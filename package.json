@@ -1,0 +1,28 @@
+{
+  "name": "refood-piloto",
+  "version": "1.0.0",
+  "description": "Piloto distribuido ReFood - Sistemas Distribuidos UDLA",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "inventario": "node services/inventario/index.js",
+    "pedidos": "node services/pedidos/index.js",
+    "catalogo": "node services/catalogo/index.js",
+    "notificaciones": "node services/notificaciones/index.js",
+    "gateway": "node services/gateway/index.js",
+    "prueba:unitaria": "node scripts/prueba-unitaria.js",
+    "prueba:concurrencia": "node scripts/prueba-concurrencia.js",
+    "prueba:idempotencia": "node scripts/prueba-idempotencia.js",
+    "prueba:aislamiento": "node scripts/prueba-aislamiento.js",
+    "prueba:consistencia": "node scripts/prueba-consistencia.js",
+    "prueba:todas": "npm run prueba:unitaria && npm run prueba:concurrencia && npm run prueba:idempotencia && npm run prueba:consistencia && npm run prueba:aislamiento"
+  },
+  "dependencies": {
+    "amqplib": "^0.10.4",
+    "express": "^4.19.2",
+    "pg": "^8.12.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

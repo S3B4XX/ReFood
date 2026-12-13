@@ -1,0 +1,217 @@
+# =====================================================================
+# ReFood · topología del piloto
+# ---------------------------------------------------------------------
+# Reproduce en una máquina la topología del informe (sección 3). Cada
+# recuadro del diagrama es un contenedor independiente: proceso aislado,
+# memoria aislada, ciclo de vida propio y límites de recursos propios.
+#
+# El clúster etcd de TRES miembros es real: tiene elección de líder por
+# Raft y tolera la pérdida de un miembro (mayoría de 2 de 3). RabbitMQ y
+# PostgreSQL corren con un nodo cada uno porque replicarlos exigiría más
+# recursos de los razonables para una evaluación; está documentado como
+# reducción explícita en el README, no como un cambio de arquitectura.
+# =====================================================================
+
+name: refood
+
+x-servicio-base: &servicio-base
+  build: .
+  restart: unless-stopped
+  depends_on:
+    postgres:  { condition: service_healthy }
+    rabbitmq:  { condition: service_healthy }
+    etcd1:     { condition: service_started }
+  environment: &entorno-base
+    DB_HOST: postgres
+    DB_NAME: refood
+    AMQP_URL: amqp://refood:refood@rabbitmq:5672
+    ETCD_ENDPOINTS: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+    PREFETCH: "32"
+    MAX_ENTREGAS: "3"
+  # Consolidación de carga (informe, sección 7): límites explícitos para
+  # que ningún servicio acapare el nodo y el planificador pueda repartir.
+  deploy:
+    resources:
+      limits: { cpus: "0.50", memory: 256M }
+
+services:
+
+  # ---------------------------------------------------------------
+  # DATOS POR DOMINIO · un esquema y un usuario por servicio
+  # ---------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: refood
+      POSTGRES_USER: refood
+      POSTGRES_PASSWORD: refood
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+      - datos-postgres:/var/lib/postgresql/data
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U refood -d refood"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ---------------------------------------------------------------
+  # BROKER DE EVENTOS · colas quorum, durables, con DLQ
+  # ---------------------------------------------------------------
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: refood
+      RABBITMQ_DEFAULT_PASS: refood
+    ports:
+      - "5672:5672"
+      - "15672:15672"   # consola: http://localhost:15672 (refood/refood)
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  # ---------------------------------------------------------------
+  # PLANO DE COORDINACIÓN · clúster Raft de tres miembros
+  # Sirve para: registro de servicios (discovery sin SPOF) y elección
+  # del líder que ejecuta el barrido de reservas vencidas.
+  # ---------------------------------------------------------------
+  etcd1: &etcd-base
+    image: quay.io/coreos/etcd:v3.5.15
+    environment:
+      ETCD_NAME: etcd1
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd1:2380
+      ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+      ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd1:2379
+      ETCD_INITIAL_CLUSTER: etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      ETCD_INITIAL_CLUSTER_STATE: new
+      ETCD_INITIAL_CLUSTER_TOKEN: refood-cluster
+      ETCD_ENABLE_V2: "false"
+    ports: ["2379:2379"]
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  etcd2:
+    <<: *etcd-base
+    ports: []
+    environment:
+      ETCD_NAME: etcd2
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd2:2380
+      ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+      ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd2:2379
+      ETCD_INITIAL_CLUSTER: etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      ETCD_INITIAL_CLUSTER_STATE: new
+      ETCD_INITIAL_CLUSTER_TOKEN: refood-cluster
+      ETCD_ENABLE_V2: "false"
+
+  etcd3:
+    <<: *etcd-base
+    ports: []
+    environment:
+      ETCD_NAME: etcd3
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd3:2380
+      ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+      ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd3:2379
+      ETCD_INITIAL_CLUSTER: etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      ETCD_INITIAL_CLUSTER_STATE: new
+      ETCD_INITIAL_CLUSTER_TOKEN: refood-cluster
+      ETCD_ENABLE_V2: "false"
+
+  # ---------------------------------------------------------------
+  # INVENTARIO · DOS réplicas.
+  # Demuestra transparencia de replicación (el cliente no elige cuál lo
+  # atiende) y elección de líder (solo una ejecuta el barrido).
+  # ---------------------------------------------------------------
+  inventario-a:
+    <<: *servicio-base
+    command: ["node", "services/inventario/index.js"]
+    environment:
+      <<: *entorno-base
+      SERVICIO: inventario
+      INSTANCIA: inventario-a
+      DB_ESQUEMA: inventario
+      DB_USER: svc_inventario
+      DB_PASSWORD: refood_inventario
+      PUERTO: "3001"
+      HOSTNAME: inventario-a
+
+  inventario-b:
+    <<: *servicio-base
+    command: ["node", "services/inventario/index.js"]
+    environment:
+      <<: *entorno-base
+      SERVICIO: inventario
+      INSTANCIA: inventario-b
+      DB_ESQUEMA: inventario
+      DB_USER: svc_inventario
+      DB_PASSWORD: refood_inventario
+      PUERTO: "3001"
+      HOSTNAME: inventario-b
+
+  pedidos:
+    <<: *servicio-base
+    command: ["node", "services/pedidos/index.js"]
+    environment:
+      <<: *entorno-base
+      SERVICIO: pedidos
+      INSTANCIA: pedidos-a
+      DB_ESQUEMA: pedidos
+      DB_USER: svc_pedidos
+      DB_PASSWORD: refood_pedidos
+      PUERTO: "3002"
+      HOSTNAME: pedidos
+      URL_INVENTARIO: http://inventario-a:3001
+      TIMEOUT_RESERVA_MS: "500"
+
+  notificaciones:
+    <<: *servicio-base
+    command: ["node", "services/notificaciones/index.js"]
+    environment:
+      <<: *entorno-base
+      SERVICIO: notificaciones
+      INSTANCIA: notificaciones-a
+      DB_ESQUEMA: notificaciones
+      DB_USER: svc_notificaciones
+      DB_PASSWORD: refood_notificaciones
+      PUERTO: "3003"
+      HOSTNAME: notificaciones
+
+  catalogo:
+    <<: *servicio-base
+    command: ["node", "services/catalogo/index.js"]
+    environment:
+      <<: *entorno-base
+      SERVICIO: catalogo
+      INSTANCIA: catalogo-a
+      DB_ESQUEMA: catalogo
+      DB_USER: svc_catalogo
+      DB_PASSWORD: refood_catalogo
+      PUERTO: "3004"
+      HOSTNAME: catalogo
+
+  # ---------------------------------------------------------------
+  # PUNTO DE ENTRADA · única superficie que ve el cliente
+  # ---------------------------------------------------------------
+  gateway:
+    <<: *servicio-base
+    command: ["node", "services/gateway/index.js"]
+    ports: ["8080:8080"]
+    environment:
+      <<: *entorno-base
+      SERVICIO: gateway
+      INSTANCIA: gateway-a
+      PUERTO: "8080"
+      URL_INVENTARIO: http://inventario-a:3001
+      URL_PEDIDOS: http://pedidos:3002
+      URL_NOTIFICACIONES: http://notificaciones:3003
+      URL_CATALOGO: http://catalogo:3004
+
+volumes:
+  datos-postgres:

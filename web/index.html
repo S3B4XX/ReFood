@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReFood · piloto distribuido</title>
+<style>
+  :root{
+    --vino:#8c1d40; --vino-claro:#f6eaef; --tinta:#1d1f22; --gris:#6b7280;
+    --borde:#e5e7eb; --fondo:#fafafa; --ok:#166534; --alerta:#b45309; --error:#b91c1c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--fondo);color:var(--tinta);
+       font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  header{background:var(--vino);color:#fff;padding:20px 28px}
+  header h1{margin:0;font-size:20px;letter-spacing:.2px}
+  header p{margin:4px 0 0;opacity:.85;font-size:13px}
+  main{max-width:1180px;margin:0 auto;padding:22px 28px 60px}
+  .rejilla{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:18px}
+  section{background:#fff;border:1px solid var(--borde);border-radius:10px;padding:16px 18px}
+  section h2{margin:0 0 4px;font-size:15px;color:var(--vino)}
+  .sub{margin:0 0 12px;font-size:12.5px;color:var(--gris)}
+  .etiqueta{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;
+            background:var(--vino-claro);color:var(--vino);font-weight:600}
+  .etiqueta.ap{background:#eef6ff;color:#1d4ed8}
+  .lote{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;
+        padding:10px 0;border-bottom:1px solid var(--borde)}
+  .lote:last-child{border-bottom:0}
+  .lote b{display:block;font-size:14px}
+  .lote small{color:var(--gris);font-size:12px}
+  button{background:var(--vino);color:#fff;border:0;border-radius:7px;padding:7px 13px;
+         font-size:13px;cursor:pointer;font-weight:500}
+  button:hover{filter:brightness(1.1)}
+  button.sec{background:#fff;color:var(--vino);border:1px solid var(--vino)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .barra{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  td,th{text-align:left;padding:5px 6px;border-bottom:1px solid var(--borde)}
+  th{color:var(--gris);font-weight:600;font-size:12px}
+  pre{background:#0f1115;color:#d7dae0;padding:12px;border-radius:8px;overflow:auto;
+      font-size:12px;max-height:260px;margin:0}
+  .ok{color:var(--ok)} .alerta{color:var(--alerta)} .error{color:var(--error)}
+  .pie{margin-top:22px;font-size:12px;color:var(--gris);text-align:center}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>ReFood · piloto de sistema distribuido</h1>
+  <p>Rescate de excedentes alimentarios · Sistemas Distribuidos · Universidad de las Américas</p>
+</header>
+
+<main>
+  <div class="barra">
+    <button onclick="cargarTodo()">Actualizar todo</button>
+    <button class="sec" onclick="verTopologia()">Ver topología y quorum</button>
+    <button class="sec" onclick="escenario('rechazo')">Simular pago rechazado</button>
+    <button class="sec" onclick="escenario('ambiguo')">Simular pago ambiguo (timeout)</button>
+    <button class="sec" onclick="escenario('fallo-consumidor')">Simular consumidor caído (DLQ)</button>
+  </div>
+
+  <div class="rejilla">
+
+    <section>
+      <h2>Ofertas · autoridad de inventario</h2>
+      <p class="sub"><span class="etiqueta">CP / PC-EC</span> Decide las reservas. Lectura tras escritura.</p>
+      <div id="autoridad">cargando…</div>
+    </section>
+
+    <section>
+      <h2>Catálogo · proyección eventual</h2>
+      <p class="sub"><span class="etiqueta ap">AP / PA-EL</span> Puede ir atrasado y declara su antigüedad. No autoriza stock.</p>
+      <div id="proyeccion">cargando…</div>
+    </section>
+
+    <section>
+      <h2>Pedidos · saga con compensación</h2>
+      <p class="sub">Estados visibles: PENDIENTE · CONFIRMADO · CANCELADO. Nunca una reserva parcial.</p>
+      <div id="pedidos">cargando…</div>
+    </section>
+
+    <section>
+      <h2>Avisos · consumidor de eventos</h2>
+      <p class="sub">Consistencia eventual. Si este servicio cae, la compra continúa.</p>
+      <div id="avisos">cargando…</div>
+    </section>
+
+    <section style="grid-column:1/-1">
+      <h2>Topología y coordinación</h2>
+      <p class="sub">Instancias descubiertas por el registro etcd, quorum de Raft y estado de los circuitos.</p>
+      <pre id="topologia">pulse «Ver topología y quorum»</pre>
+    </section>
+
+  </div>
+
+  <p class="pie">Cada recuadro de datos lo sirve un contenedor distinto. El navegador solo conoce el gateway.</p>
+</main>
+
+<script>
+const api = async (ruta, opciones) => {
+  const r = await fetch(ruta, opciones);
+  const t = await r.text();
+  let d; try { d = JSON.parse(t); } catch { d = { crudo: t }; }
+  return { estado: r.status, datos: d, servidoPor: r.headers.get('x-servido-por') };
+};
+const dinero = (c) => '$' + (c / 100).toFixed(2);
+const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
+  : 'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replace(/x/g, () => (Math.random() * 16 | 0).toString(16)));
+
+/* ---------------- autoridad ---------------- */
+async function cargarAutoridad() {
+  const { datos, servidoPor } = await api('/api/inventario/lotes');
+  const caja = document.getElementById('autoridad');
+  const lotes = datos.lotes || [];
+  if (!lotes.length) { caja.textContent = 'sin ofertas disponibles'; return; }
+  caja.innerHTML =
+    (servidoPor ? `<p class="sub">atendido por <b>${servidoPor}</b> (el cliente no eligió la réplica)</p>` : '') +
+    lotes.map((l) => `
+      <div class="lote">
+        <div>
+          <b>${l.nombre}</b>
+          <small>${l.comercio} · ${dinero(l.precio_centavos)} · quedan ${l.stock}</small><br>
+          <small>alérgenos: ${l.alergenos} · ${l.conservacion}</small>
+        </div>
+        <button onclick="comprar('${l.id}')" ${l.stock < 1 ? 'disabled' : ''}>Reservar</button>
+      </div>`).join('');
+}
+
+/* ---------------- proyección ---------------- */
+async function cargarProyeccion() {
+  const { datos } = await api('/api/catalogo/catalogo');
+  const caja = document.getElementById('proyeccion');
+  const lotes = datos.lotes || [];
+  if (!lotes.length) { caja.textContent = 'la proyección aún no recibió eventos'; return; }
+  caja.innerHTML = `<table><tr><th>Lote</th><th>Stock</th><th>Versión</th><th>Antigüedad</th></tr>` +
+    lotes.map((l) => `<tr>
+        <td>${l.nombre || l.lote_id.slice(0, 8)}</td>
+        <td>${l.stock}</td><td>${l.version}</td>
+        <td class="${l.antiguedad_ms > 5000 ? 'alerta' : 'ok'}">${l.antiguedad_ms} ms</td>
+      </tr>`).join('') + '</table>';
+}
+
+/* ---------------- pedidos ---------------- */
+async function cargarPedidos() {
+  const { datos } = await api('/api/pedidos/pedidos');
+  const caja = document.getElementById('pedidos');
+  const ps = datos.pedidos || [];
+  if (!ps.length) { caja.textContent = 'todavía no hay pedidos'; return; }
+  caja.innerHTML = `<table><tr><th>Pedido</th><th>Estado</th><th>Total</th><th>Motivo</th></tr>` +
+    ps.slice(0, 12).map((p) => `<tr>
+        <td>${p.id.slice(0, 8)}</td>
+        <td class="${p.estado === 'CONFIRMADO' ? 'ok' : p.estado === 'CANCELADO' ? 'error' : 'alerta'}">${p.estado}</td>
+        <td>${dinero(p.total_centavos)}</td>
+        <td><small>${p.motivo || '—'}</small></td>
+      </tr>`).join('') + '</table>';
+}
+
+/* ---------------- avisos ---------------- */
+async function cargarAvisos() {
+  const caja = document.getElementById('avisos');
+  try {
+    const { datos } = await api('/api/notificaciones/avisos');
+    const as = datos.avisos || [];
+    caja.innerHTML = as.length
+      ? as.slice(0, 8).map((a) => `<div class="lote"><div><b>${a.tipo}</b><small>${a.mensaje}</small></div></div>`).join('')
+      : 'sin avisos todavía';
+  } catch {
+    caja.innerHTML = '<span class="alerta">notificaciones no responde · los avisos quedan pendientes en la cola y la compra sigue funcionando</span>';
+  }
+}
+
+/* ---------------- acciones ---------------- */
+async function comprar(loteId, simular) {
+  const r = await api('/api/pedidos/pedidos', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'idempotency-key': uuid(), 'x-usuario': 'demo@udla.edu.ec' },
+    body: JSON.stringify({ items: [{ lote_id: loteId, cantidad: 1 }], simular }),
+  });
+  document.getElementById('topologia').textContent =
+    `POST /api/pedidos/pedidos -> ${r.estado}\n` + JSON.stringify(r.datos, null, 2);
+  cargarTodo();
+}
+
+async function escenario(tipo) {
+  const { datos } = await api('/api/inventario/lotes');
+  const lote = (datos.lotes || []).find((l) => l.stock > 0);
+  if (!lote) { alert('No hay lotes con stock para el escenario.'); return; }
+  comprar(lote.id, tipo);
+}
+
+async function verTopologia() {
+  const { datos } = await api('/api/topologia');
+  document.getElementById('topologia').textContent = JSON.stringify(datos, null, 2);
+}
+
+function cargarTodo() {
+  cargarAutoridad(); cargarProyeccion(); cargarPedidos(); cargarAvisos();
+}
+
+cargarTodo();
+setInterval(cargarTodo, 5000);
+</script>
+</body>
+</html>
